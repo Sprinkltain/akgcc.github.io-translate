@@ -131,12 +131,12 @@ var filters = {
   },
 };
 
-// fetch('https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/'+serverString+'/gamedata/excel/zone_table.json')
+// fetch('https://raw.githubusercontent.com/Kengxxiao/ArknightsGameData/master/'+serverString+'../gamedata/excel/zone_table.json')
 fetch(`${DATA_BASE[serverString]}/gamedata/excel/skill_table.json`)
   .then((res) => fixedJson(res))
   .then((json) => {
     skill_table = json;
-    return fetch("/json/challenges.json");
+    return fetch("../json/challenges.json");
   })
   .then((res) => fixedJson(res))
   .then((js) => {
