@@ -89,6 +89,11 @@
     "#akPop .ak-head{display:flex;align-items:center;gap:6px;}",
     "#akPop .ak-word{font-weight:600;font-size:15px;}",
     "#akPop .ak-trans{color:#9fd6a5;margin-top:4px;white-space:pre-wrap;max-height:50vh;overflow:auto;}",
+    "#akPop .ak-more{background:none;border:none;color:#7ab7d6;font-size:12px;padding:2px 0;cursor:pointer;text-align:left;}",
+    "#akPop .ak-more:active{color:#9dbfd4;}",
+    /* звуковые эффекты: кнопка без имени файла — иконка вместо строки с именем */
+    ".soundBtn .fileName{display:none;}",
+    ".soundBtn{--btn-size:1.7rem;}",
     "#akPop .ak-note{color:#cfcfcf;font-size:12px;margin-top:4px;white-space:pre-wrap;}",
     "#akPop .ak-tag{display:inline-block;background:#3d5a80;color:#fff;font-size:10px;",
       "padding:1px 6px;border-radius:8px;margin-top:6px;}",
@@ -270,12 +275,13 @@
   var pop = document.createElement("div");
   pop.id = "akPop";
   document.body.appendChild(pop);
-  var popWord, popTrans, popNote, popTag, popAdd, popSrc, popDict;
+  var popWord, popTrans, popNote, popTag, popAdd, popSrc, popDict, popMore;
   function buildPop() {
     pop.innerHTML =
       '<div class="ak-head"><span class="ak-word"></span>' +
       '<button class="ak-add" type="button">+ в словарик</button></div>' +
       '<div class="ak-trans"></div>' +
+      '<button class="ak-more" type="button">ещё…</button>' +
       '<div class="ak-dict"></div>' +
       '<div class="ak-note"></div>' +
       '<div class="ak-tag">термин игры</div>' +
@@ -287,6 +293,12 @@
     popTag = pop.querySelector(".ak-tag");
     popAdd = pop.querySelector(".ak-add");
     popSrc = pop.querySelector(".ak-src");
+    popMore = pop.querySelector(".ak-more");
+    popMore.addEventListener("click", function (e) {
+      e.stopPropagation();
+      popTrans.textContent = pop.dataset.full || "";
+      popMore.style.display = "none";
+    });
     popAdd.addEventListener("click", function (e) {
       e.stopPropagation();
       var w = pop.dataset.word || "";
@@ -320,6 +332,9 @@
     popTrans.classList.remove("ak-err");
     popTrans.textContent = opts.trans || "перевожу…";
     pop.dataset.tr = opts.trans || "";
+    var fullTr = opts.full || "";
+    pop.dataset.full = fullTr;
+    popMore.style.display = fullTr && fullTr !== opts.trans ? "" : "none";
     popDict.style.display = opts.dictHTML ? "" : "none";
     popDict.innerHTML = opts.dictHTML || "";
     popSrc.textContent = opts.src || "";
@@ -332,6 +347,35 @@
     pop.style.top = py + "px";
   }
   function hidePop() { pop.style.display = "none"; }
+
+  /* первое значение из статьи словаря */
+  function firstSense(s) {
+    var t = s.replace(/^_[IVXLC]+\s+/, "").replace(/^\d+\.\s*/, "");
+    var pos = "", rest = t;
+    var m = t.match(/^(.*?)\s*\d+>\s*/);
+    if (m && m[1].trim()) {
+      pos = m[1].trim();
+      rest = t.slice(m[0].length);
+    }
+    var semi = rest.indexOf(";");
+    var nextMark = rest.search(/\s+\d+>/);
+    var synMark = rest.search(/\s+син\.|\s+ант\./);
+    var cut = -1;
+    if (semi !== -1) cut = semi;
+    if (nextMark !== -1 && (cut === -1 || nextMark < cut)) cut = nextMark;
+    if (synMark !== -1 && (cut === -1 || synMark < cut)) cut = synMark;
+    var sense = cut === -1 ? rest.trim() : rest.slice(0, cut).trim();
+    if (!sense) return t.slice(0, 110);
+    var out = (pos ? pos + " " : "") + sense;
+    out = out.replace(/^(\S+)\s+\d+\.\s+/, "$1 ");
+    if (out.length > 110) {
+      out = out.slice(0, 110);
+      var c = out.lastIndexOf(" ");
+      if (c > 40) out = out.slice(0, c);
+      out += "…";
+    }
+    return out;
+  }
 
   /* ----------------------------------------------------------- слово из точки */
   function isWordChar(ch) {
@@ -530,7 +574,7 @@
 
       /* кэш сетевых переводов */
       if (cache[key]) {
-        showPop(x, y, text, { trans: cache[key].t, src: cache[key].src });
+        showPop(x, y, text, { trans: cache[key].t, full: cache[key].f || "", src: cache[key].src });
         return;
       }
 
@@ -550,9 +594,10 @@
         dictLookup(text).then(function (entry) {
           if (entry) {
             var tr = entry.m ? cleanArticle(entry.m) : entry.v.slice(0, 6).join(", ");
-            cache[key] = { t: tr, src: "словарь" };
+            var short = entry.m ? firstSense(tr) : tr;
+            cache[key] = { t: short, f: tr, src: "словарь" };
             saveMap(CACHE_KEY, cache);
-            showPop(x, y, text, { trans: tr, src: "офлайн-словарь" });
+            showPop(x, y, text, { trans: short, full: tr, src: "офлайн-словарь" });
             return;
           }
           /* словарь промолчал: Google, затем MyMemory */
