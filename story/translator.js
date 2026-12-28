@@ -1,15 +1,14 @@
 /* ============================================================================
-   Arknights Story Reader — модуль перевода слов и фраз
+   Arknights Story Reader — модуль перевода слов и фраз (v3)
    Самодостаточная надстройка над читалкой: механику story.js не меняет.
    Подключение: перед </body> в story/index.html добавить
      <script src="translator.js"></script>
-   Работает только на странице /story/.
-   Словарь: офлайн, формат dict (7-е изд. словаря В. К. Мюллера, электронная
-   версия E. S. Cymbalyuk, GNU GPL), файлы story/mueller/*.json, грузятся
-   по требованию.
    Цепочка перевода:
-     слово: глоссарий -> офлайн-словарь -> Google (gtx) -> MyMemory
-     фраза: Google (gtx) -> MyMemory
+     слово:   глоссарий (glossary.json) -> офлайн-словарь (dict/en-ru-*.json)
+              -> Google (gtx) -> MyMemory
+     фраза:   Google (gtx) -> MyMemory
+   Офлайн-словарь собран из двуязычных данных MUSE (Conneau et al.,
+   источник — открытые данные, в т.ч. Wiktionary), разбит по буквам.
    ============================================================================ */
 (function () {
   "use strict";
@@ -22,70 +21,86 @@
   var MOVE_TOLERANCE = 12;       // px: сдвиг больше этого = скролл, не тап
   var MYMEMORY = "https://api.mymemory.translated.net/get?q={Q}&langpair=en|ru";
   var GTX = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&dt=bd&q={Q}";
-  var CACHE_KEY = "akTrans_cache_v1";
+  var DICT_PREFIX = "dict/en-ru-";  // относительно папки story/
+  var CACHE_KEY = "akTrans_cache_v2";
   var BOOK_KEY = "akTrans_wordbook_v1";
 
-  /* база словаря лежит рядом с этим скриптом */
-  var scriptUrl = (document.currentScript && document.currentScript.src) || location.href;
-  var DICT_BASE = new URL("mueller/", scriptUrl);
-
-  /* fetch с таймаутом: зависший запрос не блокирует подсказку */
-  function fetchTimeout(url, ms) {
-    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
-    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, ms) : null;
-    return fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
-      .then(function (r) {
-        if (timer) clearTimeout(timer);
-        return r;
-      })
-      .catch(function (e) {
-        if (timer) clearTimeout(timer);
-        throw e;
-      });
-  }
-
-  /* -------------------------------------------------- глоссарий терминов игры */
-  var GLOSSARY = {
-    "terra": { ru: "Терра", note: "Мир игры: планета, где стихийные бедствия вынуждают людей жить в мобильных городах." },
-    "originium": { ru: "Ориджиниум", note: "Минерал — источник энергии и всех технологий Терры. При контакте вызывает орипатию." },
-    "oripathy": { ru: "Орипатия", note: "Неизлечимая болезнь, вызванная контактом с Ориджиниумом. Постепенно кристаллизирует тело." },
-    "the infected": { ru: "Заражённые", note: "Носители орипатии. Подвергаются дискриминации и изоляции по всему миру Терры." },
-    "infected": { ru: "Заражённые", note: "Носители орипатии. Подвергаются дискриминации и изоляции по всему миру Терры." },
-    "reunion": { ru: "Реюнион", note: "Движение заражённых, борющихся с притеснениями. Известно радикальными методами." },
-    "reunion movement": { ru: "Движение «Реюнион»", note: "Движение заражённых, борющихся с притеснениями. Известно радикальными методами." },
-    "rhodes island": { ru: "Родос-Айленд", note: "Фармацевтическая компания и одноимённый корабль; лечит орипатию и защищает заражённых." },
-    "doctor": { ru: "Доктор", note: "Главный герой: стратег Родос-Айленда, проснувшийся без памяти о прошлом." },
-    "kal'tsit": { ru: "Кальцит", note: "Глава медицинской службы Родос-Айленда. Одна из старейших фигур в мире Терры." },
-    "amiya": { ru: "Амия", note: "Юный лидер Родос-Айленда, носитель дара Пророка и лидерство над оперативниками." },
-    "catastrophe": { ru: "Катастрофа", note: "Стихийное бедствие, притягиваемое скоплениями Ориджиниума. Уничтожает целые регионы." },
-    "catastrophe messenger": { ru: "Предвестник Катастрофы", note: "Тот, кто предсказывает движение Катастроф и предупреждает города об угрозе." },
-    "lungmen": { ru: "Лунгмен", note: "Мегаполис-государство; место многих событий сюжета." },
-    "ursus": { ru: "Урсус", note: "Империя Урсус — северное государство, отсылка к Российской империи." },
-    "victoria": { ru: "Виктория", note: "Мощное государство Терры, отсылка к Британской империи." },
-    "leithanien": { ru: "Лейтания", note: "Государство с сильной магической традицией, отсылка к Австро-Венгрии и Германии." },
-    "kazimierz": { ru: "Казимеж", note: "Рыцарское государство, отсылка к Польше." },
-    "laterano": { ru: "Латерано", note: "Теократическое государство, отсылка к Ватикану." },
-    "sarkaz": { ru: "Сарказ", note: "Раса, издревле живущая войной; разбросанные племена и наёмники." },
-    "operator": { ru: "Оперативник", note: "Сотрудник Родос-Айленда, выполняющий боевые и исследовательские задачи." },
-    "prophet": { ru: "Пророк", note: "Обладатель редкого дара предвидения, связанного с судьбой Терры." }
+  /* базовый глоссарий — страховка, если glossary.json не загрузился.
+     полный и обновляемый глоссарий лежит в story/glossary.json */
+  var GLOSSARY_INLINE = {
+    "terra": { ru: "Терра", tag: "термин игры", note: "Мир игры: планета, где стихийные бедствия вынуждают людей жить в мобильных городах." },
+    "originium": { ru: "Ориджиниум", tag: "термин игры", note: "Минерал — источник энергии и всех технологий Терры. При контакте вызывает орипатию." },
+    "oripathy": { ru: "Орипатия", tag: "термин игры", note: "Неизлечимая болезнь, вызванная контактом с Ориджиниумом. Постепенно кристаллизирует тело." },
+    "the infected": { ru: "Заражённые", tag: "термин игры", note: "Носители орипатии. Подвергаются дискриминации и изоляции по всему миру Терры." },
+    "infected": { ru: "Заражённые", tag: "термин игры", note: "Носители орипатии. Подвергаются дискриминации и изоляции по всему миру Терры." },
+    "reunion": { ru: "Реюнион", tag: "термин игры", note: "Движение заражённых, борющихся с притеснениями. Известно радикальными методами." },
+    "reunion movement": { ru: "Движение «Реюнион»", tag: "термин игры", note: "Движение заражённых, борющихся с притеснениями. Известно радикальными методами." },
+    "rhodes island": { ru: "Родос-Айленд", tag: "термин игры", note: "Фармацевтическая компания и одноимённый корабль; лечит орипатию и защищает заражённых." },
+    "doctor": { ru: "Доктор", tag: "персонаж", note: "Главный герой: стратег Родос-Айленда, проснувшийся без памяти о прошлом." },
+    "kal'tsit": { ru: "Кальцит", tag: "персонаж", note: "Глава медицинской службы Родос-Айленда. Одна из старейших фигур в мире Терры." },
+    "amiya": { ru: "Амия", tag: "персонаж", note: "Юный лидер Родос-Айленда, носитель дара Пророка и лидерство над оперативниками." },
+    "catastrophe": { ru: "Катастрофа", tag: "термин игры", note: "Стихийное бедствие, притягиваемое скоплениями Ориджиниума. Уничтожает целые регионы." },
+    "catastrophe messenger": { ru: "Предвестник Катастрофы", tag: "термин игры", note: "Тот, кто предсказывает движение Катастроф и предупреждает города об угрозе." },
+    "prts": { ru: "ПРТС", tag: "термин игры", note: "ИИ-система Родос-Айленда: управление кораблём, анализ данных, связь." },
+    "lungmen": { ru: "Лунгмен", tag: "место", note: "Мегаполис-государство; место многих событий сюжета." },
+    "ursus": { ru: "Урсус", tag: "место", note: "Империя Урсус — северное государство, отсылка к Российской империи." },
+    "victoria": { ru: "Виктория", tag: "место", note: "Мощное государство Терры, отсылка к Британской империи." },
+    "leithanien": { ru: "Лейтания", tag: "место", note: "Государство с сильной магической традицией, отсылка к Австро-Венгрии и Германии." },
+    "kazimierz": { ru: "Казимеж", tag: "место", note: "Рыцарское государство, отсылка к Польше." },
+    "laterano": { ru: "Латерано", tag: "место", note: "Теократическое государство, отсылка к Ватикану." },
+    "sarkaz": { ru: "Сарказ", tag: "термин игры", note: "Раса, издревле живущая войной; разбросанные племена и наёмники." },
+    "operator": { ru: "Оперативник", tag: "термин игры", note: "Сотрудник Родос-Айленда, выполняющий боевые и исследовательские задачи." },
+    "prophet": { ru: "Пророк", tag: "термин игры", note: "Обладатель редкого дара предвидения, связанного с судьбой Терры." }
   };
+
+  /* удалённый глоссарий (glossary.json) */
+  var glossaryRemote = null, glossaryLoading = null;
+  function loadGlossary() {
+    if (glossaryRemote !== null) return Promise.resolve(glossaryRemote);
+    if (glossaryLoading) return glossaryLoading;
+    glossaryLoading = fetchTimeout("glossary.json", 15000)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        glossaryRemote = j || null;
+        glossaryLoading = undefined;
+        return glossaryRemote;
+      })
+      .catch(function () {
+        glossaryRemote = null;
+        glossaryLoading = undefined;
+        return null;
+      });
+    return glossaryLoading;
+  }
+  function glossaryEntry(text) {
+    var key = text.trim().toLowerCase();
+    return loadGlossary().then(function (g) {
+      if (g && g[key]) return g[key];
+      return GLOSSARY_INLINE[key] || null;
+    });
+  }
 
   /* ------------------------------------------------------------------- стили */
   var css = [
-    "#akPop{position:fixed;z-index:99999;max-width:320px;min-width:160px;max-height:55vh;overflow:auto;",
+    "#akPop{position:fixed;z-index:99999;max-width:320px;min-width:160px;",
       "background:rgba(24,26,32,.96);color:#eee;border:1px solid rgba(255,255,255,.18);",
       "border-radius:10px;padding:10px 12px;font-size:14px;line-height:1.4;",
       "box-shadow:0 6px 24px rgba(0,0,0,.45);display:none;}",
-    "#akPop .ak-word{font-weight:600;font-size:15px;margin-right:6px;}",
-    "#akPop .ak-trans{color:#9fd6a5;margin-top:4px;}",
+    "#akPop .ak-head{display:flex;align-items:center;gap:6px;}",
+    "#akPop .ak-word{font-weight:600;font-size:15px;}",
+    "#akPop .ak-trans{color:#9fd6a5;margin-top:4px;white-space:pre-wrap;max-height:50vh;overflow:auto;}",
     "#akPop .ak-note{color:#cfcfcf;font-size:12px;margin-top:4px;white-space:pre-wrap;}",
     "#akPop .ak-tag{display:inline-block;background:#3d5a80;color:#fff;font-size:10px;",
       "padding:1px 6px;border-radius:8px;margin-top:6px;}",
+    "#akPop .ak-tag.person{background:#8a4f5d;}",
+    "#akPop .ak-tag.place{background:#5d7d3d;}",
     "#akPop .ak-add{margin-left:auto;background:#2f6f4f;color:#fff;border:0;border-radius:6px;",
-      "padding:3px 8px;font-size:12px;cursor:pointer;}",
+      "padding:3px 8px;font-size:12px;cursor:pointer;white-space:nowrap;}",
     "#akPop .ak-add.saved{background:#555;cursor:default;}",
     "#akPop .ak-err{color:#e8a08a;}",
     "#akPop .ak-src{color:#8aa;font-size:10px;margin-top:4px;}",
+    "#akPop .ak-pos{color:#7ab7d6;font-size:12px;margin-top:2px;}",
+    "#akPop .ak-pos b{font-weight:600;color:#9dbfd4;}",
     /* на тексте читалки запрещаем системные всплывашки и подсветку при тапе */
     "#storyDisp .text, #storyDisp .interactable-text, #akReadCustom, #akReadCustom *{",
       "-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;}",
@@ -124,7 +139,7 @@
   styleEl.textContent = css;
   document.head.appendChild(styleEl);
 
-  /* ------------------------------------------------------------------- кэш */
+  /* --------------------------------------------------------------- утилиты */
   function loadMap(key) {
     try { return JSON.parse(localStorage.getItem(key)) || {}; }
     catch (e) { return {}; }
@@ -135,132 +150,139 @@
   var cache = loadMap(CACHE_KEY);
   var book = loadMap(BOOK_KEY);
 
-  /* =================================================== офлайн-словарь Мюллера */
-  /* формат записи: "транскрипция|текст статьи"; при отсутствии — просто текст */
-  var dictLetters = {};
-  var dictInflight = {};
-
-  function getLetter(c) {
-    if (dictLetters[c]) return Promise.resolve(dictLetters[c]);
-    if (!dictInflight[c]) {
-      dictInflight[c] = fetchTimeout(DICT_BASE + c + ".json", 20000)
-        .then(function (r) { return r.ok ? r.json() : {}; })
-        .then(function (j) { dictLetters[c] = j || {}; return dictLetters[c]; })
-        .catch(function () { dictLetters[c] = {}; return dictLetters[c]; });
-    }
-    return dictInflight[c];
-  }
-
-  /* базовые формы слова: licked → lick, running → run, goes → go и т.п. */
-  function baseForms(w) {
-    var forms = [w], add = function (x) { if (x && forms.indexOf(x) < 0) forms.push(x); };
-    var unDouble = function (x) {
-      if (/[bcdfgklmnprstvz]{2}$/.test(x) && x.length > 3) return x.slice(0, -1);
-      return null;
-    };
-    if (/ies$/.test(w)) { add(w.slice(0, -3) + "y"); add(w.slice(0, -3)); }
-    else if (/es$/.test(w)) { add(w.slice(0, -2)); add(w.slice(0, -1)); }
-    else if (/s$/.test(w) && !/ss$/.test(w)) { add(w.slice(0, -1)); }
-    if (/ing$/.test(w)) { add(w.slice(0, -3)); add(w.slice(0, -3) + "e"); add(unDouble(w.slice(0, -3))); }
-    if (/ied$/.test(w)) { add(w.slice(0, -3) + "y"); }
-    else if (/ed$/.test(w)) { add(w.slice(0, -2)); add(w.slice(0, -2) + "e"); add(w.slice(0, -1)); add(unDouble(w.slice(0, -2))); }
-    if (/er$/.test(w)) { add(w.slice(0, -2)); add(w.slice(0, -1)); add(unDouble(w.slice(0, -2))); }
-    if (/est$/.test(w)) { add(w.slice(0, -3)); add(w.slice(0, -2)); add(unDouble(w.slice(0, -3))); }
-    if (/'s$/.test(w)) { add(w.slice(0, -2)); }
-    if (/ly$/.test(w) && w.length > 4) { add(w.slice(0, -2)); add(w.slice(0, -2) + "l"); }
-    return forms;
-  }
-
-  var POS_MAP = [
-    [/_a\./g, "прил."], [/_adv\./g, "нареч."], [/_n\./g, "сущ."], [/_v\./g, "гл."],
-    [/_v\._t\./g, "гл. (перех.)"], [/_refl\./g, "возвр."], [/_pl\./g, "мн. ч."],
-    [/_гл\./g, "гл."]
-  ];
-  function prettyDict(s) {
-    POS_MAP.forEach(function (p) { s = s.replace(p[0], p[1]); });
-    return s;
-  }
-
-  function dictLookup(word) {
-    var w = word.toLowerCase();
-    return getLetter(w[0]).then(function (d) {
-      if (d[w]) return { word: w, entry: d[w], exact: true };
-      /* пробуем базовые формы */
-      var forms = baseForms(w).slice(1);
-      var i = 0;
-      function next() {
-        if (i >= forms.length) return null;
-        var f = forms[i++];
-        return getLetter(f[0]).then(function (d2) {
-          if (d2[f]) return { word: f, entry: d2[f], form: w };
-          return next();
-        });
-      }
-      return next();
-    });
-  }
-
-  function parseEntry(entry) {
-    var tr = "", body = entry;
-    var m = entry.match(/^(?:_([IVX]+)\s*)?\[([^\[\]]+)\]\s*/);
-    if (m) { tr = m[2]; body = entry.slice(m[0].length); }
-    return { tr: tr, body: prettyDict(body) };
-  }
-
-  /* ------------------------------------------------- сетевые бэкенды перевода */
-  /* Google (gtx): публичный веб-эндпоинт, часто блокирован только для
-     датацентровых IP — с телефона обычно работает. Массив предложений. */
-  function googleTranslate(text, cb) {
-    var url = GTX.replace("{Q}", encodeURIComponent(text.trim()));
-    fetchTimeout(url, 8000)
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        var out = "";
-        if (j && j[0]) {
-          for (var i = 0; i < j[0].length; i++) {
-            if (j[0][i] && j[0][i][0]) out += j[0][i][0];
-          }
-        }
-        if (!out) throw new Error("пустой ответ");
-        cb(out, "Google");
+  function fetchTimeout(url, ms) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, ms) : null;
+    return fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r;
       })
-      .catch(function () { cb(null, null); });
-  }
-
-  function mymemory(text, cb) {
-    var url = MYMEMORY.replace("{Q}", encodeURIComponent(text.trim()));
-    fetchTimeout(url, 12000)
-      .then(function (r) { return r.json(); })
-      .then(function (j) {
-        var tr = j && j.responseData && j.responseData.translatedText;
-        if ((j && j.responseStatus !== 200) || !tr) {
-          cb(null, { error: "Сервисы перевода недоступны, попробуйте позже" }, "");
-          return;
-        }
-        cb(tr, "MyMemory");
-      })
-      .catch(function () {
-        cb(null, { error: "Нет связи с сервисами перевода (сеть или блокировка API)" }, "");
+      .catch(function (e) {
+        if (timer) clearTimeout(timer);
+        throw e;
       });
   }
 
-  function cachePut(key, val) { cache[key] = val; saveMap(CACHE_KEY, cache); }
+  /* ------------------------------------------------------ бэкенды перевода */
+  /* офлайн-словарь: chunks по первой букве */
+  var dictMem = {};
+  var dictLoading = {};
+  function loadDictChunk(letter) {
+    if (dictMem[letter] !== undefined) return Promise.resolve(dictMem[letter]);
+    if (dictLoading[letter]) return dictLoading[letter];
+    dictLoading[letter] = fetchTimeout(DICT_PREFIX + letter + ".json", 15000)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        dictMem[letter] = j || null;
+        delete dictLoading[letter];
+        return dictMem[letter];
+      })
+      .catch(function () {
+        dictMem[letter] = null;
+        delete dictLoading[letter];
+        return null;
+      });
+    return dictLoading[letter];
+  }
+  function dictForms(w) {
+    var forms = [w];
+    if (w.slice(-3) === "ies") forms.push(w.slice(0, -3) + "y");
+    if (w.slice(-3) === "ves") forms.push(w.slice(0, -3) + "f");
+    if (w.slice(-2) === "es") forms.push(w.slice(0, -2));
+    if (w.slice(-1) === "s" && w.slice(-2) !== "ss") forms.push(w.slice(0, -1));
+    if (w.slice(-3) === "ied") forms.push(w.slice(0, -3) + "y");
+    if (w.slice(-2) === "ed") {
+      forms.push(w.slice(0, -2));
+      if (w.length > 4 && w.charAt(w.length - 3) === w.charAt(w.length - 4)) forms.push(w.slice(0, -3));
+    }
+    if (w.slice(-3) === "ing") {
+      forms.push(w.slice(0, -3));
+      forms.push(w.slice(0, -3) + "e");
+      if (w.length > 5 && w.charAt(w.length - 4) === w.charAt(w.length - 5)) forms.push(w.slice(0, -4));
+    }
+    return forms;
+  }
+  function dictLookup(word) {
+    var w = word.trim().toLowerCase();
+    if (!/^[a-z][a-z'\-]*$/.test(w)) return Promise.resolve(null);
+    return loadDictChunk(w.charAt(0)).then(function (chunk) {
+      if (!chunk) return null;
+      var forms = dictForms(w);
+      for (var i = 0; i < forms.length; i++) {
+        var e = chunk[forms[i]];
+        if (e && (e.m || (e.v && e.v.length))) return e;
+      }
+      return null;
+    });
+  }
+
+  /* статья Мюллера: метки в читаемый вид */
+  var MARKS = [
+    ["_p. p.", "прич. прош."], ["_v.i.", "гл. непер."], ["_v.t.", "гл. пер."],
+    ["_a.", "прил."], ["_adv.", "нареч."], ["_n.", "сущ."], ["_v.", "гл."],
+    ["_prep.", "предл."], ["_pron.", "мест."], ["_conj.", "союз"], ["_cj.", "союз"],
+    ["_interj.", "межд."], ["_num.", "числ."], ["_pl.", "мн."], ["_attr.", "атрибутивно"],
+    ["_Syn:", "син."], ["_Ant:", "ант."], ["_obs.", "уст."], ["_comp.", "сравн. ст."]
+  ];
+  function cleanArticle(s) {
+    s = " " + s + " ";
+    for (var i = 0; i < MARKS.length; i++) {
+      s = s.split(MARKS[i][0]).join(" " + MARKS[i][1] + " ");
+    }
+    s = s.replace(/(^|\s)_([а-яё]+\.)/g, "$1$2");
+    s = s.replace(/\s{2,}/g, " ").trim();
+    return s.split(" | ").join("\n");
+  }
+
+  /* Google gtx: слова (dt=bd — словарные значения) и фразы (dt=t) */
+  function gtxTranslate(text) {
+    var url = GTX.replace("{Q}", encodeURIComponent(text));
+    return fetchTimeout(url, 7000)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var out = {};
+        if (Array.isArray(j) && Array.isArray(j[0]) && j[0][0] && typeof j[0][0][0] === "string") {
+          out.main = j[0][0][0];
+        }
+        if (Array.isArray(j) && Array.isArray(j[1]) && j[1].length) {
+          out.dict = j[1].slice(0, 3).map(function (e) {
+            return { pos: e[0], v: (e[1] || []).slice(0, 5) };
+          });
+        }
+        if (!out.main && !out.dict) throw new Error("пустой ответ");
+        return out;
+      });
+  }
+
+  /* MyMemory — последний рубеж */
+  function myMemoryTranslate(text) {
+    return fetchTimeout(MYMEMORY.replace("{Q}", encodeURIComponent(text.trim())), 8000)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var tr = j && j.responseData && j.responseData.translatedText;
+        if ((j && j.responseStatus !== 200) || !tr) throw new Error("MyMemory недоступен");
+        return tr;
+      });
+  }
 
   /* ----------------------------------------------------------- элемент подсказки */
   var pop = document.createElement("div");
   pop.id = "akPop";
   document.body.appendChild(pop);
-  var popWord, popTrans, popNote, popTag, popAdd, popSrc;
+  var popWord, popTrans, popNote, popTag, popAdd, popSrc, popDict;
   function buildPop() {
     pop.innerHTML =
       '<div class="ak-head"><span class="ak-word"></span>' +
       '<button class="ak-add" type="button">+ в словарик</button></div>' +
       '<div class="ak-trans"></div>' +
+      '<div class="ak-dict"></div>' +
       '<div class="ak-note"></div>' +
       '<div class="ak-tag">термин игры</div>' +
       '<div class="ak-src"></div>';
     popWord = pop.querySelector(".ak-word");
     popTrans = pop.querySelector(".ak-trans");
+    popDict = pop.querySelector(".ak-dict");
     popNote = pop.querySelector(".ak-note");
     popTag = pop.querySelector(".ak-tag");
     popAdd = pop.querySelector(".ak-add");
@@ -286,15 +308,22 @@
     popAdd.style.display = opts.noAdd ? "none" : "";
     popAdd.textContent = book[word.toLowerCase()] ? "в словарике" : "+ в словарик";
     popAdd.classList.toggle("saved", !!book[word.toLowerCase()]);
-    popTag.style.display = opts.glossary ? "" : "none";
+    if (opts.tagText) {
+      popTag.style.display = "";
+      popTag.textContent = opts.tagText;
+      popTag.className = "ak-tag" + (opts.tagClass ? " " + opts.tagClass : "");
+    } else {
+      popTag.style.display = "none";
+    }
     popNote.style.display = opts.note ? "" : "none";
     popNote.textContent = opts.note || "";
     popTrans.classList.remove("ak-err");
     popTrans.textContent = opts.trans || "перевожу…";
     pop.dataset.tr = opts.trans || "";
+    popDict.style.display = opts.dictHTML ? "" : "none";
+    popDict.innerHTML = opts.dictHTML || "";
     popSrc.textContent = opts.src || "";
     pop.style.display = "block";
-    /* позиционирование с клампом к окну */
     var r = pop.getBoundingClientRect();
     var px = Math.min(Math.max(8, x + 12), innerWidth - r.width - 8);
     var py = y + 18;
@@ -304,7 +333,7 @@
   }
   function hidePop() { pop.style.display = "none"; }
 
-  /* ----------------------------------------------------------- «своё» слово из точки */
+  /* ----------------------------------------------------------- слово из точки */
   function isWordChar(ch) {
     return /[\w\u00C0-\u024F\u2019']/.test(ch);
   }
@@ -340,7 +369,6 @@
     try {
       var r = document.createRange();
       var a = startW, b = endW;
-      /* упорядочиваем по позиции в документе */
       if (a.node !== b.node) {
         var cmp = a.node.compareDocumentPosition(b.node);
         if (cmp & Node.DOCUMENT_POSITION_PRECEDING) { var t = a; a = b; b = t; }
@@ -363,7 +391,7 @@
     return !!el.closest("button, a, input, select, textarea, .decision, .itemBtn, .soundBtn, .ak-ui");
   }
 
-  /* выделение фразы: подсветка */
+  /* подсветка выделенной фразы */
   var lastMark = null;
   function markRange(range) {
     clearMark();
@@ -387,7 +415,6 @@
   var downX, downY, downT, longTimer, dragging = false, downOnReader = false, anchorWord = null;
 
   document.addEventListener("pointerdown", function (e) {
-    /* клик по подсказке не закрывает её */
     if (e.target.closest && e.target.closest("#akPop, #akBookPanel, #akCustomWrap, #akCustomBox, #akFab")) return;
     hidePop();
     clearMark();
@@ -411,7 +438,6 @@
     if (!downOnReader || !dragging) return;
     var dx = e.clientX - downX, dy = e.clientY - downY;
     if (Math.hypot(dx, dy) < MOVE_TOLERANCE) return;
-    /* растяжка: от опорного слова до слова под пальцем */
     var endW = wordAtPoint(e.clientX, e.clientY);
     if (!endW) return;
     var ph = phraseRange(anchorWord, endW);
@@ -442,7 +468,6 @@
         return;
       }
       if (moved || wasLong) return;
-      /* обычный клик мышью — тоже переводим слово (удобно на десктопе) */
       var w = wordAtPoint(e.clientX, e.clientY);
       if (w) {
         markRangeFromWord(w);
@@ -454,11 +479,7 @@
     /* тач */
     if (dragging) {
       dragging = false;
-      /* лонгтап с растяжкой: переводим выделенную фразу */
-      var phrase = null;
-      if (lastMark) {
-        phrase = lastMark.textContent.trim();
-      }
+      var phrase = lastMark ? lastMark.textContent.trim() : null;
       if (!phrase || !/[a-zA-Z]/.test(phrase)) {
         var aw = anchorWord;
         if (aw) {
@@ -471,7 +492,6 @@
       return;
     }
     if (moved || wasLong) return;
-    /* короткий тап: слово под пальцем */
     var w2 = wordAtPoint(e.clientX, e.clientY);
     if (w2) {
       markRangeFromWord(w2);
@@ -488,66 +508,86 @@
     } catch (e) {}
   }
 
-  function translateAndShow(text, x, y) {
-    var key = text.trim().toLowerCase();
-    var gloss = GLOSSARY[key];
-    if (gloss) {
-      showPop(x, y, text, { trans: gloss.ru, note: gloss.note, glossary: true });
-      return;
-    }
-    /* закэшированный вариант */
-    if (cache[key]) {
-      showPop(x, y, text, { trans: cache[key], src: "MyMemory" });
-      return;
-    }
-    showPop(x, y, text, {});
-    var isSingle = !/\s/.test(text.trim());
-    if (isSingle) {
-      /* 1) офлайн-словарь, 2) Google, 3) MyMemory */
-      dictLookup(key).then(function (hit) {
-        if (pop.dataset.word !== text) return; /* подсказка уже переключилась */
-        if (hit) {
-          var p = parseEntry(hit.entry);
-          if (p.body) {
-            showPop(x, y, text, {
-              trans: p.body,
-              src: (p.tr ? p.tr + " • " : "") + "словарь Мюллера" + (hit.form ? " (база: " + hit.form + ")" : "")
-            });
-            return;
-          }
-        }
-        /* в словаре нет — Google, потом MyMemory */
-        googleTranslate(text, function (tr, src) {
-          if (tr) { cachePut(key, tr); showMy(text, x, y, tr, null, src); return; }
-          mymemory(text, function (tr2, err, src2) { showMy(text, x, y, tr2, err, src2); });
-        });
-      }).catch(function () {
-        googleTranslate(text, function (tr, src) {
-          if (tr) { cachePut(key, tr); showMy(text, x, y, tr, null, src); return; }
-          mymemory(text, function (tr2, err, src2) { showMy(text, x, y, tr2, err, src2); });
-        });
-      });
-    } else {
-      /* фраза: Google, потом MyMemory */
-      googleTranslate(text, function (tr, src) {
-        if (tr) { cachePut(key, tr); showMy(text, x, y, tr, null, src); return; }
-        mymemory(text, function (tr2, err, src2) { showMy(text, x, y, tr2, err, src2); });
-      });
-    }
+  /* ------------------------------------------------- цепочка перевода и показ */
+  function isSingleWord(text) {
+    return /^[A-Za-z][A-Za-z'\-]*$/.test(text.trim());
   }
 
-  function showMy(text, x, y, tr, err, src) {
-    if (pop.dataset.word !== text) return;
-    if (err) {
-      popTrans.textContent = err.error;
-      popTrans.classList.add("ak-err");
-      popSrc.textContent = "";
-    } else {
-      pop.dataset.tr = tr;
-      popTrans.textContent = tr;
-      popAdd.style.display = "";
-      popSrc.textContent = src || "";
-    }
+  function translateAndShow(text, x, y) {
+    var key = text.trim().toLowerCase();
+
+    glossaryEntry(text).then(function (gloss) {
+      if (gloss) {
+        showPop(x, y, text, {
+          trans: gloss.ru,
+          note: gloss.note,
+          tagText: gloss.tag || "термин игры",
+          tagClass: gloss.tag === "персонаж" ? "person" : (gloss.tag === "место" ? "place" : ""),
+          src: "термин игры"
+        });
+        return;
+      }
+
+      /* кэш сетевых переводов */
+      if (cache[key]) {
+        showPop(x, y, text, { trans: cache[key].t, src: cache[key].src });
+        return;
+      }
+
+      showPop(x, y, text, {});
+
+      function finish(tr, src) {
+        cache[key] = { t: tr, src: src };
+        saveMap(CACHE_KEY, cache);
+        showPop(x, y, text, { trans: tr, src: src });
+      }
+      function netFail(msg) {
+        showPop(x, y, text, { trans: msg });
+        popTrans.classList.add("ak-err");
+      }
+
+      if (isSingleWord(text)) {
+        dictLookup(text).then(function (entry) {
+          if (entry) {
+            var tr = entry.m ? cleanArticle(entry.m) : entry.v.slice(0, 6).join(", ");
+            cache[key] = { t: tr, src: "словарь" };
+            saveMap(CACHE_KEY, cache);
+            showPop(x, y, text, { trans: tr, src: "офлайн-словарь" });
+            return;
+          }
+          /* словарь промолчал: Google, затем MyMemory */
+          gtxTranslate(text).then(function (g) {
+            if (g.dict && g.dict.length) {
+              var html = g.dict.map(function (d) {
+                return '<div class="ak-pos"><b>' + d.pos + ":</b> " + d.v.join(", ") + "</div>";
+              }).join("");
+              var tr = g.main || g.dict.map(function (d) { return d.v[0]; }).join(", ");
+              cache[key] = { t: tr, src: "Google" };
+              saveMap(CACHE_KEY, cache);
+              showPop(x, y, text, { trans: tr, src: "Google", dictHTML: html });
+            } else {
+              finish(g.main, "Google");
+            }
+          }).catch(function () {
+            myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+              .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
+          });
+        }).catch(function () {
+          myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+            .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
+        });
+        return;
+      }
+
+      /* фраза: Google -> MyMemory */
+      gtxTranslate(text).then(function (g) {
+        if (g.main) finish(g.main, "Google");
+        else throw new Error("empty");
+      }).catch(function () {
+        myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+          .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
+      });
+    });
   }
 
   /* подавляем контекстное меню только на тексте читалки */
@@ -555,21 +595,6 @@
     if (isReaderArea(e.target) && !isInteractive(e.target)) e.preventDefault();
   });
 
-  /* сброс касания: при отмене жеста системой (жест iOS/Android) не должно
-     оставаться «залипших» состояний лонгтапа и растяжки */
-  function resetTouchState() {
-    if (longTimer) { clearTimeout(longTimer); longTimer = null; }
-    dragging = false;
-    downOnReader = false;
-    anchorWord = null;
-  }
-  document.addEventListener("pointercancel", resetTouchState);
-  /* сворачивание вкладки / блокировка экрана — гасим подсказку и касание */
-  document.addEventListener("visibilitychange", function () {
-    if (document.visibilityState !== "visible") { hidePop(); resetTouchState(); }
-  });
-
-  /* закрытие подсказки при скролле и ресайзе */
   addEventListener("scroll", hidePop, true);
   addEventListener("resize", hidePop);
 
