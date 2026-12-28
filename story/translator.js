@@ -111,11 +111,11 @@
       "-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;}",
     /* но машинное выделение текста сюжета оставляем включённым (мышь) */
     "#storyDisp .text, #storyDisp .interactable-text{user-select:text;-webkit-user-select:text;}",
-    /* на сенсорных устройствах системное выделение выключаем: иначе лонгтап
-       запускает выделение браузера и pointercancel обрывает растягивание фразы */
+    /* на сенсорных устройствах системное выделение выключаем полностью:
+       иначе лонгтап запускает выделение браузера, а pointercancel обрывает жест */
     "@media (hover: none) and (pointer: coarse){",
-      "#storyDisp .text, #storyDisp .interactable-text, #akReadCustom .body, #akReadCustom .body *{",
-        "user-select:none;-webkit-user-select:none;}",
+      "#storyDisp, #storyDisp *, #akReadCustom, #akReadCustom *, #akCustomBox{",
+        "user-select:none !important;-webkit-user-select:none !important;}",
     "}",
     /* выделение фразы пальцем/мышью */
     "#storyDisp .ak-phrase, #akReadCustom .ak-phrase{background:rgba(63,145,96,.35);border-radius:3px;}",
@@ -389,6 +389,18 @@
     return out;
   }
 
+  /* статья состоит только из примеров-фраз вида «retreating chin - срезанный подбородок»,
+     без собственного значения слова */
+  function articleIsExamplesOnly(t) {
+    if (/\d+>/.test(t)) return false;
+    if (/син\.|ант\./.test(t)) return false;
+    var parts = t.split(/;\s*/).filter(function (p) { return p.trim(); });
+    if (!parts.length) return false;
+    return parts.every(function (p) {
+      return /[\w\u00C0-\u024F\u0400-\u04FF\u2019'-]+\s-\s/.test(p.trim());
+    });
+  }
+
   /* ----------------------------------------------------------- слово из точки */
   function isWordChar(ch) {
     return /[\w\u00C0-\u024F\u2019']/.test(ch);
@@ -468,9 +480,10 @@
   }
 
   /* ------------------------------------------------------------ события */
-  var downX, downY, downT, longTimer, dragging = false, downOnReader = false, anchorWord = null;
+  var downX, downY, downT, longTimer, dragging = false, downOnReader = false, anchorWord = null, lastPointerType = "";
 
   document.addEventListener("pointerdown", function (e) {
+    lastPointerType = e.pointerType || "";
     if (e.target.closest && e.target.closest("#akPop, #akBookPanel, #akCustomWrap, #akCustomBox, #akFab")) return;
     hidePop();
     clearMark();
@@ -486,6 +499,7 @@
       dragging = !!anchorWord;
       if (anchorWord) {
         try { navigator.vibrate && navigator.vibrate(10); } catch (err) {}
+        try { window.getSelection().removeAllRanges(); } catch (err) {}
       }
     }, LONGTAP_MS);
   }, { passive: true });
@@ -600,10 +614,10 @@
 
       showPop(x, y, text, {});
 
-      function finish(tr, src) {
-        cache[key] = { t: tr, src: src };
+      function finish(tr, src, full) {
+        cache[key] = { t: tr, f: full || "", src: src };
         saveMap(CACHE_KEY, cache);
-        showPop(x, y, text, { trans: tr, src: src });
+        showPop(x, y, text, { trans: tr, full: full || "", src: src });
       }
       function netFail(msg) {
         showPop(x, y, text, { trans: msg });
@@ -612,29 +626,34 @@
 
       if (isSingleWord(text)) {
         dictLookup(text).then(function (entry) {
+          var full = null;
           if (entry) {
-            var tr = entry.m ? cleanArticle(entry.m) : entry.v.slice(0, 6).join(", ");
-            var short = entry.m ? firstSense(tr) : tr;
-            cache[key] = { t: short, f: tr, src: "словарь" };
-            saveMap(CACHE_KEY, cache);
-            showPop(x, y, text, { trans: short, full: tr, src: "офлайн-словарь" });
-            return;
+            full = entry.m ? cleanArticle(entry.m) : entry.v.slice(0, 6).join(", ");
+            var plain = !entry.m || !articleIsExamplesOnly(full);
+            if (plain) {
+              var short = entry.m ? firstSense(full) : full;
+              cache[key] = { t: short, f: full, src: "словарь" };
+              saveMap(CACHE_KEY, cache);
+              showPop(x, y, text, { trans: short, full: full, src: "офлайн-словарь" });
+              return;
+            }
+            /* в словаре только примеры-фразы: основной перевод берём из сети,
+               словарную статью оставляем под «ещё…» */
           }
-          /* словарь промолчал: Google, затем MyMemory */
           gtxTranslate(text).then(function (g) {
             if (g.dict && g.dict.length) {
               var html = g.dict.map(function (d) {
                 return '<div class="ak-pos"><b>' + d.pos + ":</b> " + d.v.join(", ") + "</div>";
               }).join("");
               var tr = g.main || g.dict.map(function (d) { return d.v[0]; }).join(", ");
-              cache[key] = { t: tr, src: "Google" };
+              cache[key] = { t: tr, f: full || "", src: "Google" };
               saveMap(CACHE_KEY, cache);
-              showPop(x, y, text, { trans: tr, src: "Google", dictHTML: html });
+              showPop(x, y, text, { trans: tr, full: full || "", src: "Google", dictHTML: html });
             } else {
-              finish(g.main, "Google");
+              finish(g.main, "Google", full || "");
             }
           }).catch(function () {
-            myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+            myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory", full || ""); })
               .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
           });
         }).catch(function () {
@@ -658,6 +677,13 @@
   /* во время растягивания фразы запрещаем прокрутку, чтобы жест не обрывался */
   document.addEventListener("touchmove", function (e) {
     if (dragging) e.preventDefault();
+  }, { passive: false });
+
+  /* не даём браузеру начать выделение во время жеста: нативное выделение
+     вызывает pointercancel, который обрывает растягивание фразы */
+  document.addEventListener("selectstart", function (e) {
+    if (dragging) { e.preventDefault(); return; }
+    if (lastPointerType === "touch" && downOnReader && !isInteractive(e.target)) e.preventDefault();
   }, { passive: false });
 
   /* подавляем контекстное меню только на тексте читалки */
