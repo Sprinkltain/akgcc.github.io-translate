@@ -6,7 +6,10 @@
    Работает только на странице /story/.
    Словарь: офлайн, формат dict (7-е изд. словаря В. К. Мюллера, электронная
    версия E. S. Cymbalyuk, GNU GPL), файлы story/mueller/*.json, грузятся
-   по требованию. Запасной бэкенд — MyMemory.
+   по требованию.
+   Цепочка перевода:
+     слово: глоссарий -> офлайн-словарь -> Google (gtx) -> MyMemory
+     фраза: Google (gtx) -> MyMemory
    ============================================================================ */
 (function () {
   "use strict";
@@ -18,12 +21,28 @@
   var LONGTAP_MS = 450;          // порог лонгтапа
   var MOVE_TOLERANCE = 12;       // px: сдвиг больше этого = скролл, не тап
   var MYMEMORY = "https://api.mymemory.translated.net/get?q={Q}&langpair=en|ru";
+  var GTX = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&dt=bd&q={Q}";
   var CACHE_KEY = "akTrans_cache_v1";
   var BOOK_KEY = "akTrans_wordbook_v1";
 
   /* база словаря лежит рядом с этим скриптом */
   var scriptUrl = (document.currentScript && document.currentScript.src) || location.href;
   var DICT_BASE = new URL("mueller/", scriptUrl);
+
+  /* fetch с таймаутом: зависший запрос не блокирует подсказку */
+  function fetchTimeout(url, ms) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, ms) : null;
+    return fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r;
+      })
+      .catch(function (e) {
+        if (timer) clearTimeout(timer);
+        throw e;
+      });
+  }
 
   /* -------------------------------------------------- глоссарий терминов игры */
   var GLOSSARY = {
@@ -124,7 +143,7 @@
   function getLetter(c) {
     if (dictLetters[c]) return Promise.resolve(dictLetters[c]);
     if (!dictInflight[c]) {
-      dictInflight[c] = fetch(DICT_BASE + c + ".json")
+      dictInflight[c] = fetchTimeout(DICT_BASE + c + ".json", 20000)
         .then(function (r) { return r.ok ? r.json() : {}; })
         .then(function (j) { dictLetters[c] = j || {}; return dictLetters[c]; })
         .catch(function () { dictLetters[c] = {}; return dictLetters[c]; });
@@ -188,21 +207,40 @@
     return { tr: tr, body: prettyDict(body) };
   }
 
-  /* ------------------------------------------------------- MyMemory (запасной) */
+  /* ------------------------------------------------- сетевые бэкенды перевода */
+  /* Google (gtx): публичный веб-эндпоинт, часто блокирован только для
+     датацентровых IP — с телефона обычно работает. Массив предложений. */
+  function googleTranslate(text, cb) {
+    var url = GTX.replace("{Q}", encodeURIComponent(text.trim()));
+    fetchTimeout(url, 8000)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var out = "";
+        if (j && j[0]) {
+          for (var i = 0; i < j[0].length; i++) {
+            if (j[0][i] && j[0][i][0]) out += j[0][i][0];
+          }
+        }
+        if (!out) throw new Error("пустой ответ");
+        cb(out, "Google");
+      })
+      .catch(function () { cb(null, null); });
+  }
+
   function mymemory(text, cb) {
     var url = MYMEMORY.replace("{Q}", encodeURIComponent(text.trim()));
-    fetch(url)
+    fetchTimeout(url, 12000)
       .then(function (r) { return r.json(); })
       .then(function (j) {
         var tr = j && j.responseData && j.responseData.translatedText;
         if ((j && j.responseStatus !== 200) || !tr) {
-          cb(null, { error: (j && j.responseDetails) || "Сервис перевода недоступен, попробуйте позже" });
+          cb(null, { error: "Сервисы перевода недоступны, попробуйте позже" }, "");
           return;
         }
-        cb(tr);
+        cb(tr, "MyMemory");
       })
       .catch(function () {
-        cb(null, { error: "Нет связи с сервисом перевода (сеть или блокировка API)" });
+        cb(null, { error: "Нет связи с сервисами перевода (сеть или блокировка API)" }, "");
       });
   }
 
@@ -465,51 +503,70 @@
     showPop(x, y, text, {});
     var isSingle = !/\s/.test(text.trim());
     if (isSingle) {
-      /* 1) офлайн-словарь, 2) MyMemory как запасной вариант */
+      /* 1) офлайн-словарь, 2) Google, 3) MyMemory */
       dictLookup(key).then(function (hit) {
         if (pop.dataset.word !== text) return; /* подсказка уже переключилась */
         if (hit) {
           var p = parseEntry(hit.entry);
-          var parts = [];
-          if (p.tr) parts.push(p.tr);
-          if (hit.form) parts.push("форма слова: " + hit.form);
-          showPop(x, y, text, {
-            trans: p.body || null,
-            note: hit.form ? "" : "",
-            src: (p.tr ? p.tr + " • " : "") + "словарь Мюллера" + (hit.form ? " (база: " + hit.form + ")" : "")
-          });
-          if (!p.body) { /* на всякий случай */
-            mymemory(text, function (tr, err) { showMy(text, x, y, tr, err); });
+          if (p.body) {
+            showPop(x, y, text, {
+              trans: p.body,
+              src: (p.tr ? p.tr + " • " : "") + "словарь Мюллера" + (hit.form ? " (база: " + hit.form + ")" : "")
+            });
+            return;
           }
-        } else {
-          mymemory(text, function (tr, err) { showMy(text, x, y, tr, err); });
         }
+        /* в словаре нет — Google, потом MyMemory */
+        googleTranslate(text, function (tr, src) {
+          if (tr) { cachePut(key, tr); showMy(text, x, y, tr, null, src); return; }
+          mymemory(text, function (tr2, err, src2) { showMy(text, x, y, tr2, err, src2); });
+        });
       }).catch(function () {
-        mymemory(text, function (tr, err) { showMy(text, x, y, tr, err); });
+        googleTranslate(text, function (tr, src) {
+          if (tr) { cachePut(key, tr); showMy(text, x, y, tr, null, src); return; }
+          mymemory(text, function (tr2, err, src2) { showMy(text, x, y, tr2, err, src2); });
+        });
       });
     } else {
-      mymemory(text, function (tr, err) { showMy(text, x, y, tr, err); });
+      /* фраза: Google, потом MyMemory */
+      googleTranslate(text, function (tr, src) {
+        if (tr) { cachePut(key, tr); showMy(text, x, y, tr, null, src); return; }
+        mymemory(text, function (tr2, err, src2) { showMy(text, x, y, tr2, err, src2); });
+      });
     }
   }
 
-  function showMy(text, x, y, tr, err) {
+  function showMy(text, x, y, tr, err, src) {
     if (pop.dataset.word !== text) return;
     if (err) {
       popTrans.textContent = err.error;
       popTrans.classList.add("ak-err");
       popSrc.textContent = "";
     } else {
-      cachePut(text.trim().toLowerCase(), tr);
       pop.dataset.tr = tr;
       popTrans.textContent = tr;
       popAdd.style.display = "";
-      popSrc.textContent = "MyMemory";
+      popSrc.textContent = src || "";
     }
   }
 
   /* подавляем контекстное меню только на тексте читалки */
   document.addEventListener("contextmenu", function (e) {
     if (isReaderArea(e.target) && !isInteractive(e.target)) e.preventDefault();
+  });
+
+  /* сброс касания: при отмене жеста системой (жест iOS/Android) не должно
+     оставаться «залипших» состояний лонгтапа и растяжки */
+  function resetTouchState() {
+    if (longTimer) { clearTimeout(longTimer); longTimer = null; }
+    dragging = false;
+    downOnReader = false;
+    anchorWord = null;
+  }
+  document.addEventListener("pointercancel", resetTouchState);
+  /* сворачивание вкладки / блокировка экрана — гасим подсказку и касание */
+  document.addEventListener("visibilitychange", function () {
+    if (document.visibilityState !== "visible") { hidePop(); resetTouchState(); }
   });
 
   /* закрытие подсказки при скролле и ресайзе */
