@@ -1,0 +1,5 @@
+Словарь: V. K. Mueller English-Russian Dictionary, 7th edition.
+Электронная версия в формате dict: сборка mueller-dict
+(http://mueller-dict.sourceforge.net), из Debian-пакета mueller7-dict.
+Лицензия электронной версии: GNU GPL.
+Конвертация в JSON: статьи ограничены ~340 символами.
