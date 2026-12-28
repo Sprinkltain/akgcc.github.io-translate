@@ -109,8 +109,14 @@
     /* на тексте читалки запрещаем системные всплывашки и подсветку при тапе */
     "#storyDisp .text, #storyDisp .interactable-text, #akReadCustom, #akReadCustom *{",
       "-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;}",
-    /* но машинное выделение текста сюжета оставляем включённым */
+    /* но машинное выделение текста сюжета оставляем включённым (мышь) */
     "#storyDisp .text, #storyDisp .interactable-text{user-select:text;-webkit-user-select:text;}",
+    /* на сенсорных устройствах системное выделение выключаем: иначе лонгтап
+       запускает выделение браузера и pointercancel обрывает растягивание фразы */
+    "@media (hover: none) and (pointer: coarse){",
+      "#storyDisp .text, #storyDisp .interactable-text, #akReadCustom .body, #akReadCustom .body *{",
+        "user-select:none;-webkit-user-select:none;}",
+    "}",
     /* выделение фразы пальцем/мышью */
     "#storyDisp .ak-phrase, #akReadCustom .ak-phrase{background:rgba(63,145,96,.35);border-radius:3px;}",
     /* плавающие кнопки модуля */
@@ -214,11 +220,17 @@
     return loadDictChunk(w.charAt(0)).then(function (chunk) {
       if (!chunk) return null;
       var forms = dictForms(w);
+      /* выбираем лучшую статью среди форм: точная форма, но без полноценных
+         значений (только фразы типа "retreating chin") уступает базовой форме */
+      var best = null, bestScore = -1;
       for (var i = 0; i < forms.length; i++) {
         var e = chunk[forms[i]];
-        if (e && (e.m || (e.v && e.v.length))) return e;
+        if (!e || !(e.m || (e.v && e.v.length))) continue;
+        var score = e.m ? (/\d+>/.test(e.m) ? 3 : 1) : 0.5;
+        if (i === 0) score += 0.5;
+        if (score > bestScore) { bestScore = score; best = e; }
       }
-      return null;
+      return best;
     });
   }
 
@@ -479,7 +491,15 @@
   }, { passive: true });
 
   document.addEventListener("pointermove", function (e) {
-    if (!downOnReader || !dragging) return;
+    if (!downOnReader) return;
+    if (!dragging) {
+      /* палец уже уехал — лонгтап не должен срабатывать */
+      if (longTimer && Math.hypot(e.clientX - downX, e.clientY - downY) > MOVE_TOLERANCE) {
+        clearTimeout(longTimer);
+        longTimer = null;
+      }
+      return;
+    }
     var dx = e.clientX - downX, dy = e.clientY - downY;
     if (Math.hypot(dx, dy) < MOVE_TOLERANCE) return;
     var endW = wordAtPoint(e.clientX, e.clientY);
@@ -634,6 +654,11 @@
       });
     });
   }
+
+  /* во время растягивания фразы запрещаем прокрутку, чтобы жест не обрывался */
+  document.addEventListener("touchmove", function (e) {
+    if (dragging) e.preventDefault();
+  }, { passive: false });
 
   /* подавляем контекстное меню только на тексте читалки */
   document.addEventListener("contextmenu", function (e) {
