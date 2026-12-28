@@ -1,9 +1,14 @@
 /* ============================================================================
-   Arknights Story Reader — модуль перевода слов и фраз
+   Arknights Story Reader — модуль перевода слов и фраз (v2)
    Самодостаточная надстройка над читалкой: механику story.js не меняет.
    Подключение: перед </body> в story/index.html добавить
      <script src="translator.js"></script>
-   Работает только на странице /story/.
+   Цепочка перевода:
+     слово:   глоссарий терминов -> офлайн-словарь (dict/en-ru-*.json)
+              -> Google (gtx) -> MyMemory
+     фраза:   Google (gtx) -> MyMemory
+   Офлайн-словарь собран из двуязычных данных MUSE (Conneau et al.,
+   источник — открытые данные, в т.ч. Wiktionary), разбит по буквам.
    ============================================================================ */
 (function () {
   "use strict";
@@ -15,7 +20,9 @@
   var LONGTAP_MS = 450;          // порог лонгтапа
   var MOVE_TOLERANCE = 12;       // px: сдвиг больше этого = скролл, не тап
   var MYMEMORY = "https://api.mymemory.translated.net/get?q={Q}&langpair=en|ru";
-  var CACHE_KEY = "akTrans_cache_v1";
+  var GTX = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=ru&dt=t&dt=bd&q={Q}";
+  var DICT_PREFIX = "dict/en-ru-";  // относительно папки story/
+  var CACHE_KEY = "akTrans_cache_v2";
   var BOOK_KEY = "akTrans_wordbook_v1";
 
   /* -------------------------------------------------- глоссарий терминов игры */
@@ -50,16 +57,19 @@
       "background:rgba(24,26,32,.96);color:#eee;border:1px solid rgba(255,255,255,.18);",
       "border-radius:10px;padding:10px 12px;font-size:14px;line-height:1.4;",
       "box-shadow:0 6px 24px rgba(0,0,0,.45);display:none;}",
-    "#akPop .ak-word{font-weight:600;font-size:15px;margin-right:6px;}",
+    "#akPop .ak-head{display:flex;align-items:center;gap:6px;}",
+    "#akPop .ak-word{font-weight:600;font-size:15px;}",
     "#akPop .ak-trans{color:#9fd6a5;margin-top:4px;}",
     "#akPop .ak-note{color:#cfcfcf;font-size:12px;margin-top:4px;white-space:pre-wrap;}",
     "#akPop .ak-tag{display:inline-block;background:#3d5a80;color:#fff;font-size:10px;",
       "padding:1px 6px;border-radius:8px;margin-top:6px;}",
     "#akPop .ak-add{margin-left:auto;background:#2f6f4f;color:#fff;border:0;border-radius:6px;",
-      "padding:3px 8px;font-size:12px;cursor:pointer;}",
+      "padding:3px 8px;font-size:12px;cursor:pointer;white-space:nowrap;}",
     "#akPop .ak-add.saved{background:#555;cursor:default;}",
     "#akPop .ak-err{color:#e8a08a;}",
     "#akPop .ak-src{color:#8aa;font-size:10px;margin-top:4px;}",
+    "#akPop .ak-pos{color:#7ab7d6;font-size:12px;margin-top:2px;}",
+    "#akPop .ak-pos b{font-weight:600;color:#9dbfd4;}",
     /* на тексте читалки запрещаем системные всплывашки и подсветку при тапе */
     "#storyDisp .text, #storyDisp .interactable-text, #akReadCustom, #akReadCustom *{",
       "-webkit-touch-callout:none;-webkit-tap-highlight-color:transparent;}",
@@ -98,7 +108,7 @@
   styleEl.textContent = css;
   document.head.appendChild(styleEl);
 
-  /* ------------------------------------------------------------------- кэш */
+  /* --------------------------------------------------------------- утилиты */
   function loadMap(key) {
     try { return JSON.parse(localStorage.getItem(key)) || {}; }
     catch (e) { return {}; }
@@ -109,31 +119,101 @@
   var cache = loadMap(CACHE_KEY);
   var book = loadMap(BOOK_KEY);
 
-  /* ------------------------------------------------------ работа с API MyMemory */
-  function translatePhrase(text, cb) {
-    var key = text.trim().toLowerCase();
-    if (!key) return cb("Пусто");
-    var gloss = GLOSSARY[key];
-    if (gloss) {
-      cb(gloss.ru, { glossary: gloss });
-      return;
+  function fetchTimeout(url, ms) {
+    var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+    var timer = ctrl ? setTimeout(function () { ctrl.abort(); }, ms) : null;
+    return fetch(url, ctrl ? { signal: ctrl.signal } : undefined)
+      .then(function (r) {
+        if (timer) clearTimeout(timer);
+        return r;
+      })
+      .catch(function (e) {
+        if (timer) clearTimeout(timer);
+        throw e;
+      });
+  }
+
+  /* ------------------------------------------------------ бэкенды перевода */
+  /* офлайн-словарь: chunks по первой букве */
+  var dictMem = {};   // letter -> объект|null
+  var dictLoading = {};
+  function loadDictChunk(letter) {
+    if (dictMem[letter] !== undefined) return Promise.resolve(dictMem[letter]);
+    if (dictLoading[letter]) return dictLoading[letter];
+    dictLoading[letter] = fetchTimeout(DICT_PREFIX + letter + ".json", 15000)
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (j) {
+        dictMem[letter] = j || null;
+        delete dictLoading[letter];
+        return dictMem[letter];
+      })
+      .catch(function () {
+        dictMem[letter] = null;
+        delete dictLoading[letter];
+        return null;
+      });
+    return dictLoading[letter];
+  }
+  function dictForms(w) {
+    var forms = [w];
+    if (w.slice(-3) === "ies") forms.push(w.slice(0, -3) + "y");
+    if (w.slice(-3) === "ves") forms.push(w.slice(0, -3) + "f");
+    if (w.slice(-2) === "es") forms.push(w.slice(0, -2));
+    if (w.slice(-1) === "s" && w.slice(-2) !== "ss") forms.push(w.slice(0, -1));
+    if (w.slice(-3) === "ied") forms.push(w.slice(0, -3) + "y");
+    if (w.slice(-2) === "ed") {
+      forms.push(w.slice(0, -2));
+      if (w.length > 4 && w.charAt(w.length - 3) === w.charAt(w.length - 4)) forms.push(w.slice(0, -3));
     }
-    if (cache[key]) { cb(cache[key]); return; }
-    var url = MYMEMORY.replace("{Q}", encodeURIComponent(text.trim()));
-    fetch(url)
+    if (w.slice(-3) === "ing") {
+      forms.push(w.slice(0, -3));
+      forms.push(w.slice(0, -3) + "e");
+      if (w.length > 5 && w.charAt(w.length - 4) === w.charAt(w.length - 5)) forms.push(w.slice(0, -4));
+    }
+    return forms;
+  }
+  function dictLookup(word) {
+    var w = word.trim().toLowerCase();
+    if (!/^[a-z][a-z'\-]*$/.test(w)) return Promise.resolve(null);
+    return loadDictChunk(w.charAt(0)).then(function (chunk) {
+      if (!chunk) return null;
+      var forms = dictForms(w);
+      for (var i = 0; i < forms.length; i++) {
+        var v = chunk[forms[i]];
+        if (v && v.length) return v.slice(0, 6);
+      }
+      return null;
+    });
+  }
+
+  /* Google gtx: слова (dt=bd — словарные значения) и фразы (dt=t) */
+  function gtxTranslate(text) {
+    var url = GTX.replace("{Q}", encodeURIComponent(text));
+    return fetchTimeout(url, 7000)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var out = {};
+        if (Array.isArray(j) && Array.isArray(j[0]) && j[0][0] && typeof j[0][0][0] === "string") {
+          out.main = j[0][0][0];
+        }
+        if (Array.isArray(j) && Array.isArray(j[1]) && j[1].length) {
+          out.dict = j[1].slice(0, 3).map(function (e) {
+            return { pos: e[0], v: (e[1] || []).slice(0, 5) };
+          });
+        }
+        if (!out.main && !out.dict) throw new Error("пустой ответ");
+        return out;
+      });
+  }
+
+  /* MyMemory — последний рубеж */
+  function myMemoryTranslate(text) {
+    return fetchTimeout(MYMEMORY.replace("{Q}", encodeURIComponent(text.trim())), 8000)
       .then(function (r) { return r.json(); })
       .then(function (j) {
         var tr = j && j.responseData && j.responseData.translatedText;
-        if (j && j.responseStatus !== 200 || !tr) {
-          cb(null, { error: (j && j.responseDetails) || "Сервис перевода недоступен, попробуйте позже" });
-          return;
-        }
-        cache[key] = tr;
-        saveMap(CACHE_KEY, cache);
-        cb(tr);
-      })
-      .catch(function () {
-        cb(null, { error: "Нет связи с сервисом перевода (сеть или блокировка API)" });
+        if ((j && j.responseStatus !== 200) || !tr) throw new Error("MyMemory недоступен");
+        return tr;
       });
   }
 
@@ -141,17 +221,19 @@
   var pop = document.createElement("div");
   pop.id = "akPop";
   document.body.appendChild(pop);
-  var popWord, popTrans, popNote, popTag, popAdd, popSrc;
+  var popWord, popTrans, popNote, popTag, popAdd, popSrc, popDict;
   function buildPop() {
     pop.innerHTML =
       '<div class="ak-head"><span class="ak-word"></span>' +
       '<button class="ak-add" type="button">+ в словарик</button></div>' +
       '<div class="ak-trans"></div>' +
+      '<div class="ak-dict"></div>' +
       '<div class="ak-note"></div>' +
       '<div class="ak-tag">термин игры</div>' +
       '<div class="ak-src"></div>';
     popWord = pop.querySelector(".ak-word");
     popTrans = pop.querySelector(".ak-trans");
+    popDict = pop.querySelector(".ak-dict");
     popNote = pop.querySelector(".ak-note");
     popTag = pop.querySelector(".ak-tag");
     popAdd = pop.querySelector(".ak-add");
@@ -183,9 +265,10 @@
     popTrans.classList.remove("ak-err");
     popTrans.textContent = opts.trans || "перевожу…";
     pop.dataset.tr = opts.trans || "";
+    popDict.style.display = opts.dictHTML ? "" : "none";
+    popDict.innerHTML = opts.dictHTML || "";
     popSrc.textContent = opts.src || "";
     pop.style.display = "block";
-    /* позиционирование с клампом к окну */
     var r = pop.getBoundingClientRect();
     var px = Math.min(Math.max(8, x + 12), innerWidth - r.width - 8);
     var py = y + 18;
@@ -195,7 +278,7 @@
   }
   function hidePop() { pop.style.display = "none"; }
 
-  /* ----------------------------------------------------------- «своё» слово из точки */
+  /* ----------------------------------------------------------- слово из точки */
   function isWordChar(ch) {
     return /[\w\u00C0-\u024F\u2019']/.test(ch);
   }
@@ -231,7 +314,6 @@
     try {
       var r = document.createRange();
       var a = startW, b = endW;
-      /* упорядочиваем по позиции в документе */
       if (a.node !== b.node) {
         var cmp = a.node.compareDocumentPosition(b.node);
         if (cmp & Node.DOCUMENT_POSITION_PRECEDING) { var t = a; a = b; b = t; }
@@ -254,7 +336,7 @@
     return !!el.closest("button, a, input, select, textarea, .decision, .itemBtn, .soundBtn, .ak-ui");
   }
 
-  /* выделение фразы: подсветка */
+  /* подсветка выделенной фразы */
   var lastMark = null;
   function markRange(range) {
     clearMark();
@@ -278,7 +360,6 @@
   var downX, downY, downT, longTimer, dragging = false, downOnReader = false, anchorWord = null;
 
   document.addEventListener("pointerdown", function (e) {
-    /* клик по подсказке не закрывает её */
     if (e.target.closest && e.target.closest("#akPop, #akBookPanel, #akCustomWrap, #akCustomBox, #akFab")) return;
     hidePop();
     clearMark();
@@ -302,7 +383,6 @@
     if (!downOnReader || !dragging) return;
     var dx = e.clientX - downX, dy = e.clientY - downY;
     if (Math.hypot(dx, dy) < MOVE_TOLERANCE) return;
-    /* растяжка: от опорного слова до слова под пальцем */
     var endW = wordAtPoint(e.clientX, e.clientY);
     if (!endW) return;
     var ph = phraseRange(anchorWord, endW);
@@ -333,7 +413,6 @@
         return;
       }
       if (moved || wasLong) return;
-      /* обычный клик мышью — тоже переводим слово (удобно на десктопе) */
       var w = wordAtPoint(e.clientX, e.clientY);
       if (w) {
         markRangeFromWord(w);
@@ -345,11 +424,7 @@
     /* тач */
     if (dragging) {
       dragging = false;
-      /* лонгтап с растяжкой: переводим выделенную фразу */
-      var phrase = null;
-      if (lastMark) {
-        phrase = lastMark.textContent.trim();
-      }
+      var phrase = lastMark ? lastMark.textContent.trim() : null;
       if (!phrase || !/[a-zA-Z]/.test(phrase)) {
         var aw = anchorWord;
         if (aw) {
@@ -362,7 +437,6 @@
       return;
     }
     if (moved || wasLong) return;
-    /* короткий тап: слово под пальцем */
     var w2 = wordAtPoint(e.clientX, e.clientY);
     if (w2) {
       markRangeFromWord(w2);
@@ -379,24 +453,77 @@
     } catch (e) {}
   }
 
+  /* ------------------------------------------------- цепочка перевода и показ */
+  function isSingleWord(text) {
+    return /^[A-Za-z][A-Za-z'\-]*$/.test(text.trim());
+  }
+
   function translateAndShow(text, x, y) {
-    var gloss = GLOSSARY[text.trim().toLowerCase()];
+    var key = text.trim().toLowerCase();
+    var gloss = GLOSSARY[key];
     if (gloss) {
-      showPop(x, y, text, { trans: gloss.ru, note: gloss.note, glossary: true });
+      showPop(x, y, text, { trans: gloss.ru, note: gloss.note, glossary: true, src: "термин игры" });
       return;
     }
+
+    /* кэш сетевых переводов */
+    if (cache[key]) {
+      showPop(x, y, text, { trans: cache[key].t, src: cache[key].src });
+      return;
+    }
+
     showPop(x, y, text, {});
-    translatePhrase(text, function (tr, err) {
-      if (err) {
-        popTrans.textContent = err.error;
-        popTrans.classList.add("ak-err");
-        popSrc.textContent = "";
-      } else {
-        pop.dataset.tr = tr;
-        popTrans.textContent = tr;
-        popAdd.style.display = "";
-        popSrc.textContent = "MyMemory";
-      }
+
+    function finish(tr, src) {
+      cache[key] = { t: tr, src: src };
+      saveMap(CACHE_KEY, cache);
+      showPop(x, y, text, { trans: tr, src: src });
+    }
+    function netFail(msg) {
+      showPop(x, y, text, { trans: msg });
+      popTrans.classList.add("ak-err");
+    }
+
+    if (isSingleWord(text)) {
+      dictLookup(text).then(function (variants) {
+        if (variants) {
+          var tr = variants.join(", ");
+          cache[key] = { t: tr, src: "словарь" };
+          saveMap(CACHE_KEY, cache);
+          showPop(x, y, text, { trans: tr, src: "офлайн-словарь" });
+          return;
+        }
+        /* словарь промолчал: Google, затем MyMemory */
+        gtxTranslate(text).then(function (g) {
+          if (g.dict && g.dict.length) {
+            var html = g.dict.map(function (d) {
+              return '<div class="ak-pos"><b>' + d.pos + ":</b> " + d.v.join(", ") + "</div>";
+            }).join("");
+            var tr = g.main || g.dict.map(function (d) { return d.v[0]; }).join(", ");
+            cache[key] = { t: tr, src: "Google" };
+            saveMap(CACHE_KEY, cache);
+            showPop(x, y, text, { trans: tr, src: "Google", dictHTML: html });
+          } else {
+            finish(g.main, "Google");
+          }
+        }).catch(function () {
+          myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+            .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
+        });
+      }).catch(function () {
+        myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+          .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
+      });
+      return;
+    }
+
+    /* фраза: Google -> MyMemory */
+    gtxTranslate(text).then(function (g) {
+      if (g.main) finish(g.main, "Google");
+      else throw new Error("empty");
+    }).catch(function () {
+      myMemoryTranslate(text).then(function (tr) { finish(tr, "MyMemory"); })
+        .catch(function () { netFail("Не удалось получить перевод (сеть)"); });
     });
   }
 
@@ -405,7 +532,6 @@
     if (isReaderArea(e.target) && !isInteractive(e.target)) e.preventDefault();
   });
 
-  /* закрытие подсказки при скролле и ресайзе */
   addEventListener("scroll", hidePop, true);
   addEventListener("resize", hidePop);
 
